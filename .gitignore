@@ -1,0 +1,6 @@
+# Environment variables (contains sensitive data)
+.env
+.venv/
+.vscode/
+.pytest_cache/
+__pycache__/
