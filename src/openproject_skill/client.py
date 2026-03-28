@@ -188,10 +188,24 @@ def parse_duration(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 def resolve_user_href(user_id_or_me: str) -> str:
-    """Return the API href for a user. Handles 'me' and numeric IDs."""
+    """Return the API href for a user. Handles 'me', numeric IDs, and usernames."""
     if user_id_or_me.lower() == "me":
         me = op_fetch("/users/me")
         return f"/api/v3/users/{me['id']}"
+
+    # If it looks like a numeric ID, use it directly
+    if user_id_or_me.isdigit():
+        return f"/api/v3/users/{user_id_or_me}"
+
+    # Otherwise, look up the user by name (partial match via ~ operator)
+    import json
+    filters = [{"name": {"operator": "~", "values": [user_id_or_me]}}]
+    resp = op_fetch(f"/users?pageSize=1&filters={json.dumps(filters)}")
+    elements = resp.get("_embedded", {}).get("elements", [])
+    if elements:
+        return f"/api/v3/users/{elements[0]['id']}"
+
+    # Fallback: couldn't find user — will likely fail with a clear API error later
     return f"/api/v3/users/{user_id_or_me}"
 
 
