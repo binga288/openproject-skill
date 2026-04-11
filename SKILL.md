@@ -1,15 +1,14 @@
 ---
 name: openproject-skill
-description: "OpenProject CRUD skill (Python) — manage work packages (with full assignee, estimates & progress support), projects, groups, news, users, watchers, relations, notifications, time entries, comments, attachments, wiki pages, and more via OpenProject API v3."
+description: "OpenProject CRUD skill (Python) — manage work packages (with full assignee, estimates & progress support), projects, groups, news, users, watchers, relations, notifications, time entries, comments, attachments, wiki pages, and more via OpenProject API v3. Integrates telegram-task-tracker for pre-processing unstructured chat input into structured tasks, then applies semantic similarity search to detect duplicates before creation."
 metadata:
   {"openclaw": 
     {
       "emoji": "📊",
       "requires": { "bins": ["uv"], "env": ["OP_HOST", "OP_API_TOKEN"] }, 
       "optional": {
-        "env": ["OP_DEFAULT_PROJECT", "OP_MAX_RESULTS", "OP_MAX_FILE_SIZE"]
-      }, 
-      "primaryEnv": "OP_API_TOKEN"
+        "env": ["OP_DEFAULT_PROJECT", "OP_MAX_RESULTS", "OP_MAX_FILE_SIZE", "OPENCLAW_API_HOST"]
+      }
     }
   }
 ---
@@ -19,6 +18,8 @@ metadata:
 Manage OpenProject work packages, projects, groups, news, users, watchers, relations, notifications, time entries, comments, attachments, wiki pages, and more via API v3. Works with cloud and self-hosted instances.
 
 Full support for **assignee**, **responsible**, **estimated time**, **remaining time**, **duration**, **start/due dates**, **version**, and **category** on work package create and update.
+
+Integrates **telegram-task-tracker** as a mandatory pre-processing step — before creating any task, the agent must first parse and organize the input through the Telegram task tracker to produce a structured task table, then apply **semantic similarity search** via OpenClaw API to detect duplicates.
 
 ## Setup
 
@@ -33,9 +34,67 @@ OP_API_TOKEN=your-api-token
 OP_DEFAULT_PROJECT=my-project
 ```
 
-5. Install dependencies: `cd {baseDir} && uv sync`
+5. (Optional) Set the OpenClaw API host for similarity search:
+
+```
+OPENCLAW_API_HOST=http://localhost:8000
+```
+
+6. Install dependencies: `cd {baseDir} && uv sync`
 
 ## Commands
+
+### Similarity Search (Duplicate Detection)
+
+Before creating any work package, use the OpenClaw similarity API to check for semantically similar existing tasks.
+
+**API Endpoint:** `POST ${OPENCLAW_API_HOST}/api/tasks/similarity` (default: `http://0.0.0.0:8000`)
+
+```bash
+# Search for similar tasks by title and description
+curl -X POST "${OPENCLAW_API_HOST:-http://0.0.0.0:8000}/api/tasks/similarity" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Fix login bug",
+    "description": "Users cannot log in after password reset",
+    "top_k": 5,
+    "project_id": 1
+  }'
+```
+
+**Request fields:**
+
+| Field | Type | Required | Default | Description |
+|---|---|---:|---:|---|
+| `title` | `string` | Yes | — | Task title to search against |
+| `description` | `string` | No | `""` | Task description for additional context |
+| `top_k` | `integer` | No | `10` | Number of results to return (1–100) |
+| `project_id` | `integer \| null` | No | `null` | Limit search to a specific project |
+
+**Response example (200 OK):**
+
+```json
+{
+  "results": [
+    {
+      "task_id": 10,
+      "title": "Deploy pipeline",
+      "score": 0.88,
+      "status": "In progress"
+    },
+    {
+      "task_id": 20,
+      "title": "CI/CD setup",
+      "score": 0.7,
+      "status": "New"
+    }
+  ]
+}
+```
+
+- `score` = `1 - cosine_distance` — higher means more similar
+- Results are sorted by score descending
+- Empty `results` array means no similar tasks found
 
 ### Work Packages
 
@@ -278,6 +337,209 @@ python {baseDir}/scripts/openproject.py oauth-app-read --id 1
 python {baseDir}/scripts/openproject.py help-text-list
 python {baseDir}/scripts/openproject.py custom-field-items --id 10
 python {baseDir}/scripts/openproject.py custom-action-execute --id 1 --wp-id 42
+```
+
+## Rules
+
+### Task Pre-processing — Telegram Chat Parsing (Mandatory First Step)
+
+**This rule applies to ALL work package creation requests, with no exceptions. It runs BEFORE similarity check.**
+
+When the user asks to create work packages — whether from a single request, a batch, or raw chat logs — the agent MUST first use the **telegram-task-tracker** skill to parse and organize the input into a structured task table.
+
+**Procedure:**
+
+1. **Invoke telegram-task-tracker**: Read and follow the skill at `skills/telegram-task-tracker/telegram-task-tracker.md`. Feed the user's input (chat transcript, free-form request, or task list) as `{{user_input}}` to the system/user prompt defined in that skill.
+
+2. **Produce the structured table**: The output MUST be a Markdown table with columns: `Action | Task | Assignee | Date | Status | Description`. This is the **single source of truth** for all subsequent steps.
+
+3. **Present to user for confirmation**: Display the extracted table to the user. Ask the user to confirm, modify, or reject entries before proceeding. Do **NOT** create any work packages until the user confirms.
+
+4. **Route each row by Action**:
+   - `CREATE` → proceed to **Similarity Check** (next rule), then `wp-create` if no duplicate.
+   - `UPDATE` → locate the existing work package and run `wp-update`.
+   - `CLOSE` → locate the existing work package and update its status to closed.
+
+5. **Carry forward fields**: Map the table columns to OpenProject fields:
+   - `Task` → `--subject`
+   - `Assignee` → `--assignee` (validate via Batch Assignee Validation rule)
+   - `Date` → `--due-date` (if parseable as `YYYY-MM-DD`; skip if `TBD`)
+   - `Status` → `--status` (map to OpenProject status names)
+   - `Description` → `--description`
+
+**Example interaction:**
+
+```
+User: 幫我把這段 Telegram 對話建成任務：
+[Alice]: 我來處理 API 的部分，下週五前搞定
+[Bob]: 登入的 bug 我修，今天會完成
+[Charlie]: 文件的部分還沒有人認領
+
+Agent:
+1. Invokes telegram-task-tracker with the chat transcript.
+2. Produces:
+
+| Action | Task | Assignee | Date | Status | Description |
+|--------|------|----------|------|--------|-------------|
+| CREATE | API implementation | Alice | 2026-04-17 | To Do | Handle the API part |
+| CREATE | Fix login bug | Bob | 2026-04-11 | In Progress | Fix the login bug, completing today |
+| CREATE | Documentation | Unassigned | TBD | To Do | Documentation work, no one claimed yet |
+
+3. Asks: "以上是從對話中整理出的任務，請確認是否正確，或需要修改？"
+
+4. User confirms → proceeds to similarity check for each CREATE row, then creates work packages.
+```
+
+**Edge cases:**
+
+- If the user's input is already a well-structured single task (e.g., "Create a task 'Fix login bug'"), the agent still runs the telegram-task-tracker step. For a single explicit task the table will have one `CREATE` row — this is expected and keeps the flow consistent.
+- If telegram-task-tracker produces no rows (no actionable tasks detected), report this to the user and ask for clarification. Do NOT create any work packages.
+
+---
+
+### Task Creation — Mandatory Similarity Check
+
+**This rule applies to ALL `CREATE` rows from the pre-processing step, with no exceptions.**
+
+After the user confirms the structured task table, for each row with `Action = CREATE`, the agent MUST follow this procedure:
+
+1. **Search for similar tasks**: Call `POST ${OPENCLAW_API_HOST}/api/tasks/similarity` with the row's `Task` as `title`, `Description` as `description`, and `project_id` (if known). Use `top_k: 10` by default.
+
+2. **Evaluate results**: Examine the returned `results` array. Apply these thresholds:
+   - **score ≥ 0.85** → treat as **duplicate** (high confidence)
+   - **0.70 ≤ score < 0.85** → treat as **potentially related** (needs user confirmation)
+   - **score < 0.70** → treat as **distinct** (safe to create)
+
+3. **Act based on evaluation**:
+
+   - **Duplicate found (score ≥ 0.85)**:
+     - Do **NOT** create a new work package.
+     - Instead, add a comment to the existing work package via `comment-add --wp-id <task_id> --body "<context>"`.
+     - Report to the user: which existing task matched, the score, and that a comment was added instead of creating a duplicate.
+
+   - **Potentially related (0.70 ≤ score < 0.85)**:
+     - Present the similar tasks to the user with their scores and titles.
+     - Ask the user to confirm: create a new task, or add a comment to an existing one.
+     - Do **NOT** proceed until the user confirms.
+
+   - **No match (score < 0.70 or empty results)**:
+     - Proceed to create the new work package as normal.
+
+4. **Report**: Always show the similarity search results (or lack thereof) to the user before taking action.
+
+**Example — full flow (telegram parsing → similarity check → create):**
+
+```
+User: 幫我建一個任務 "Set up CI pipeline" 在 backend 專案
+
+Agent:
+1. Invokes telegram-task-tracker:
+   | Action | Task | Assignee | Date | Status | Description |
+   |--------|------|----------|------|--------|-------------|
+   | CREATE | Set up CI pipeline | Unassigned | TBD | To Do | Set up CI pipeline for backend project |
+
+2. User confirms the table.
+
+3. Similarity check: POST /api/tasks/similarity
+   → { "title": "Set up CI pipeline", "project_id": 3, "top_k": 10 }
+   → Results:
+     - task_id: 101, "CI/CD setup", score: 0.91, status: "In progress"
+     - task_id: 205, "Jenkins integration", score: 0.62, status: "New"
+
+4. Score 0.91 ≥ 0.85 → duplicate detected.
+
+5. Runs: comment-add --wp-id 101 --body "Duplicate request: 'Set up CI pipeline'. Original requester context: ..."
+   → Comment added to #101.
+
+6. Reports:
+   🔍 Similarity search results:
+     - #101 "CI/CD setup" — score: 0.91 (duplicate)
+     - #205 "Jenkins integration" — score: 0.62 (distinct)
+
+   ⚠ Duplicate detected: #101 "CI/CD setup" (score: 0.91, status: In progress)
+   → Added comment to #101 instead of creating a new task.
+```
+
+**Example — no duplicates:**
+
+```
+User: Create a task "Design new logo" in project branding
+
+Agent:
+1. Invokes telegram-task-tracker:
+   | Action | Task | Assignee | Date | Status | Description |
+   |--------|------|----------|------|--------|-------------|
+   | CREATE | Design new logo | Unassigned | TBD | To Do | Design new logo for branding project |
+
+2. User confirms.
+
+3. Similarity check: POST /api/tasks/similarity
+   → { "title": "Design new logo", "project_id": 7, "top_k": 10 }
+   → Results: [] (empty)
+
+4. No similar tasks found → safe to create.
+
+5. Runs: wp-create --project branding --type Task --subject "Design new logo"
+   → Created #301
+
+6. Reports:
+   🔍 No similar tasks found.
+   ✅ Created #301 "Design new logo" in project branding.
+```
+
+### Task Update — Embedding Synchronization
+
+When a work package's `subject` (title) or `description` is updated via `wp-update`, the corresponding embedding in the vector database will be automatically re-synced by the backend after the OpenProject webhook fires. The agent does not need to manually trigger embedding updates, but should be aware that:
+
+- Similarity search results reflect the **latest synced** embeddings.
+- There may be a brief delay between a `wp-update` and the embedding being refreshed.
+
+### Closed / Deleted Task Exclusion
+
+Tasks that are **closed** or **deleted** in OpenProject are automatically excluded from similarity search results by the backend. The agent should NOT filter results further — the API already handles this.
+
+### Batch Work Package Creation — Assignee Validation
+
+When asked to create multiple work packages with assignees, follow this procedure:
+
+1. **Pre-validate users**: Before creating any work packages, run `user-list` to fetch all available users. Build a lookup of valid user names/IDs.
+2. **Cross-check assignees**: Compare every requested assignee against the lookup. Split them into two sets: **valid** (exist in OpenProject) and **invalid** (not found).
+3. **Create work packages**:
+   - For work packages whose assignee is **valid** — create with `--assignee <id>` as normal.
+   - For work packages whose assignee is **invalid** — create the work package **without** `--assignee` (leave unassigned).
+4. **Report results**: After all work packages are created, output a summary:
+   - List of successfully created work packages with their IDs and assigned users.
+   - A section listing **users that need to be created**, including the names that were requested but not found. Ask the user to provide each missing user's email (and any other required info) so you can create them via `user-list` / invite flow.
+   - A section listing **work package IDs that need manual assignee update** — the WP IDs that were created without an assignee because the user didn't exist. Once the missing users are created, these can be updated via `wp-update --id <id> --assignee <new-user-id>`.
+
+**Example interaction:**
+
+```
+User: Create these tasks in project "backend":
+  - "Set up CI" assigned to Alice
+  - "Write docs" assigned to Bob
+  - "Fix auth bug" assigned to Charlie
+
+Agent:
+1. Runs: user-list
+   → Found: Alice (id=5), Bob (id=8). NOT found: Charlie.
+2. Runs: wp-create --project backend --subject "Set up CI" --assignee 5
+   → Created #101
+3. Runs: wp-create --project backend --subject "Write docs" --assignee 8
+   → Created #102
+4. Runs: wp-create --project backend --subject "Fix auth bug"
+   → Created #103 (no assignee)
+5. Reports:
+   ✅ Created work packages:
+     - #101 "Set up CI" → assigned to Alice
+     - #102 "Write docs" → assigned to Bob
+     - #103 "Fix auth bug" → unassigned
+
+   ⚠ Users not found — please provide info to create them:
+     - Charlie (need: email, first name, last name)
+
+   📌 After creating missing users, update these work packages:
+     - wp-update --id 103 --assignee <charlie-user-id>
 ```
 
 ## Security
