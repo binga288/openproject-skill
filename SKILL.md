@@ -1,6 +1,6 @@
 ---
 name: openproject-skill
-description: "OpenProject CRUD skill (Python) — manage work packages (with full assignee, estimates & progress support), projects, groups, news, users, watchers, relations, notifications, time entries, comments, attachments, wiki pages, and more via OpenProject API v3. Integrates telegram-task-tracker for pre-processing unstructured chat input into structured tasks, then applies semantic similarity search to detect duplicates before creation."
+description: "OpenProject CRUD skill (Python) — manage work packages (with full assignee, estimates & progress support), projects, groups, news, users, watchers, relations, notifications, time entries, comments, attachments, wiki pages, and more via OpenProject API v3. Integrates telegram-task-tracker for pre-processing unstructured chat input into structured in-memory task rows, then applies semantic similarity search to detect duplicates before creation. OpenProject is the single source of truth — no local task files."
 metadata:
   {"openclaw": 
     {
@@ -19,7 +19,7 @@ Manage OpenProject work packages, projects, groups, news, users, watchers, relat
 
 Full support for **assignee**, **responsible**, **estimated time**, **remaining time**, **duration**, **start/due dates**, **version**, and **category** on work package create and update.
 
-Integrates **telegram-task-tracker** as a mandatory pre-processing step — before creating any task, the agent must first parse and organize the input through the Telegram task tracker to produce a structured task table, then apply **semantic similarity search** via OpenClaw API to detect duplicates.
+Integrates **telegram-task-tracker** as a mandatory pre-processing step — before creating any task, the agent must first parse and organize the input through the Telegram task tracker to produce **structured in-memory task rows** (no local files), then apply **semantic similarity search** via OpenClaw API to detect duplicates.
 
 ## Setup
 
@@ -345,22 +345,24 @@ python {baseDir}/scripts/openproject.py custom-action-execute --id 1 --wp-id 42
 
 **This rule applies to ALL work package creation requests, with no exceptions. It runs BEFORE similarity check.**
 
-When the user asks to create work packages — whether from a single request, a batch, or raw chat logs — the agent MUST first use the **telegram-task-tracker** skill to parse and organize the input into a structured task table.
+When the user asks to create work packages — whether from a single request, a batch, or raw chat logs — the agent MUST first use the **telegram-task-tracker** skill to parse and organize the input into a structured in-memory list of task rows.
 
 **Procedure:**
 
-1. **Invoke telegram-task-tracker**: Read and follow the skill at `skills/telegram-task-tracker/telegram-task-tracker.md`. Feed the user's input (chat transcript, free-form request, or task list) as `{{user_input}}` to the system/user prompt defined in that skill.
+1. **Invoke telegram-task-tracker**: Read and follow the skill at [skills/telegram-task-tracker/SKILL.md](../telegram-task-tracker/SKILL.md). Feed the user's input (chat transcript, free-form request, or task list) as `{{user_input}}` to the system/user prompt defined in that skill.
 
-2. **Produce the structured table**: The output MUST be a Markdown table with columns: `Action | Task | Assignee | Date | Status | Description`. This is the **single source of truth** for all subsequent steps.
+2. **Produce structured in-memory rows**: The output MUST be a structured in-memory list of rows with fields: `Action | WP_ID | Task | Assignee | Date | Status | Description | Changed_Fields`. This list is the **single source of truth** for the rest of this turn. There is **no on-disk task file** — the rows live only in memory until the matching OP CLI calls are issued.
 
-3. **Present to user for confirmation**: Display the extracted table to the user. Ask the user to confirm, modify, or reject entries before proceeding. Do **NOT** create any work packages until the user confirms.
+3. **Present to user for confirmation using the card format**: Render the extracted rows to the user using the per-assignee vertical card format defined in `telegram-task-tracker` Section 4 (Mode B). Do **NOT** render as a Markdown table — Telegram displays tables poorly. Ask the user to confirm, modify, or reject entries before proceeding. Do **NOT** create any work packages until the user confirms.
 
 4. **Route each row by Action**:
    - `CREATE` → proceed to **Similarity Check** (next rule), then `wp-create` if no duplicate.
-   - `UPDATE` → locate the existing work package and run `wp-update`.
-   - `CLOSE` → locate the existing work package and update its status to closed.
+   - `UPDATE` → use the `WP_ID` carried from `wp-list` baseline (or look up via similarity API per `telegram-task-tracker` Section 3.6 pre-flight check), then run `wp-update --id <WP_ID>`. Never read `WP_ID` from a local file.
+   - `CLOSE` → same `WP_ID` resolution as UPDATE, then `wp-update --id <WP_ID> --status "Closed"`.
+   - `NO_OP` → skip; no CLI call.
+   - `STALE` → `comment-add --wp-id <WP_ID> --body "[stale since YYYY-MM-DD] ..."` and optionally `wp-update --id <WP_ID> --description ...`.
 
-5. **Carry forward fields**: Map the table columns to OpenProject fields:
+5. **Carry forward fields**: Map the row fields to OpenProject CLI flags:
    - `Task` → `--subject`
    - `Assignee` → `--assignee` (validate via Batch Assignee Validation rule)
    - `Date` → `--due-date` (if parseable as `YYYY-MM-DD`; skip if `TBD`)
@@ -376,23 +378,45 @@ User: 幫我把這段 Telegram 對話建成任務：
 [Charlie]: 文件的部分還沒有人認領
 
 Agent:
-1. Invokes telegram-task-tracker with the chat transcript.
-2. Produces:
+1. Fetches BASELINE = wp-list --project <X> --status open
+2. Invokes telegram-task-tracker → produces 3 in-memory rows.
+3. Presents to user using the card format (grouped by assignee):
 
-| Action | Task | Assignee | Date | Status | Description |
-|--------|------|----------|------|--------|-------------|
-| CREATE | API implementation | Alice | 2026-04-17 | To Do | Handle the API part |
-| CREATE | Fix login bug | Bob | 2026-04-11 | In Progress | Fix the login bug, completing today |
-| CREATE | Documentation | Unassigned | TBD | To Do | Documentation work, no one claimed yet |
+👤 @Alice 的任務：
 
-3. Asks: "以上是從對話中整理出的任務，請確認是否正確，或需要修改？"
+1.
+Date: 2026-04-17
+Assignee: @Alice
+Task: API implementation
+Status: To Do
+Description: Handle the API part
+
+👤 @Bob 的任務：
+
+1.
+Date: 2026-04-11
+Assignee: @Bob
+Task: Fix login bug
+Status: In Progress
+Description: Fix the login bug, completing today
+
+👤 Unassigned 的任務：
+
+1.
+Date: TBD
+Assignee: Unassigned
+Task: Documentation
+Status: To Do
+Description: Documentation work, no one claimed yet
+
+Asks: "以上是從對話中整理出的任務，請確認是否正確，或需要修改？"
 
 4. User confirms → proceeds to similarity check for each CREATE row, then creates work packages.
 ```
 
 **Edge cases:**
 
-- If the user's input is already a well-structured single task (e.g., "Create a task 'Fix login bug'"), the agent still runs the telegram-task-tracker step. For a single explicit task the table will have one `CREATE` row — this is expected and keeps the flow consistent.
+- If the user's input is already a well-structured single task (e.g., "Create a task 'Fix login bug'"), the agent still runs the telegram-task-tracker step. For a single explicit task the in-memory list will have one `CREATE` row — this is expected and keeps the flow consistent.
 - If telegram-task-tracker produces no rows (no actionable tasks detected), report this to the user and ask for clarification. Do NOT create any work packages.
 
 ---
@@ -401,7 +425,7 @@ Agent:
 
 **This rule applies to ALL `CREATE` rows from the pre-processing step, with no exceptions.**
 
-After the user confirms the structured task table, for each row with `Action = CREATE`, the agent MUST follow this procedure:
+After the user confirms the structured rows (presented as per-assignee cards), for each row with `Action = CREATE`, the agent MUST follow this procedure:
 
 1. **Search for similar tasks**: Call `POST ${OPENCLAW_API_HOST}/api/tasks/similarity` with the row's `Task` as `title`, `Description` as `description`, and `project_id` (if known). Use `top_k: 10` by default.
 
@@ -433,12 +457,18 @@ After the user confirms the structured task table, for each row with `Action = C
 User: 幫我建一個任務 "Set up CI pipeline" 在 backend 專案
 
 Agent:
-1. Invokes telegram-task-tracker:
-   | Action | Task | Assignee | Date | Status | Description |
-   |--------|------|----------|------|--------|-------------|
-   | CREATE | Set up CI pipeline | Unassigned | TBD | To Do | Set up CI pipeline for backend project |
+1. Invokes telegram-task-tracker → produces one in-memory row:
 
-2. User confirms the table.
+   👤 Unassigned 的任務：
+
+   1.
+   Date: TBD
+   Assignee: Unassigned
+   Task: Set up CI pipeline
+   Status: To Do
+   Description: Set up CI pipeline for backend project
+
+2. User confirms.
 
 3. Similarity check: POST /api/tasks/similarity
    → { "title": "Set up CI pipeline", "project_id": 3, "top_k": 10 }
@@ -466,10 +496,16 @@ Agent:
 User: Create a task "Design new logo" in project branding
 
 Agent:
-1. Invokes telegram-task-tracker:
-   | Action | Task | Assignee | Date | Status | Description |
-   |--------|------|----------|------|--------|-------------|
-   | CREATE | Design new logo | Unassigned | TBD | To Do | Design new logo for branding project |
+1. Invokes telegram-task-tracker → produces one in-memory row:
+
+   👤 Unassigned 的任務：
+
+   1.
+   Date: TBD
+   Assignee: Unassigned
+   Task: Design new logo
+   Status: To Do
+   Description: Design new logo for branding project
 
 2. User confirms.
 
