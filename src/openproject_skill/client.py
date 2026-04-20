@@ -209,12 +209,28 @@ def resolve_user_href(user_id_or_me: str) -> str:
     return f"/api/v3/users/{user_id_or_me}"
 
 
+def resolve_user_id(user_id_or_name: str) -> str:
+    """Resolve 'me' / numeric id / username to a numeric user id string (for filters)."""
+    href = resolve_user_href(user_id_or_name)
+    return href.rsplit("/", 1)[-1]
+
+
 def resolve_status_href(name: str) -> str | None:
     statuses = op_fetch("/statuses")
     for s in statuses.get("_embedded", {}).get("elements", []):
         if s["name"].lower() == name.lower():
             return f"/api/v3/statuses/{s['id']}"
     return None
+
+
+def resolve_open_status_ids() -> list[str]:
+    """Return all non-terminal (isClosed == False) status ids as strings."""
+    resp = op_fetch("/statuses")
+    return [
+        str(s["id"])
+        for s in resp.get("_embedded", {}).get("elements", [])
+        if not s.get("isClosed", False)
+    ]
 
 
 def resolve_priority_href(name: str) -> str | None:

@@ -18,21 +18,68 @@ from openproject_skill.client import (
     op_fetch,
     parse_duration,
     resolve_category_href,
+    resolve_open_status_ids,
     resolve_priority_href,
     resolve_status_href,
     resolve_type_href,
     resolve_user_href,
+    resolve_user_id,
     resolve_version_href,
 )
 from openproject_skill.config import get_config
 
 
+def _serialize_wp_full(wp: dict) -> dict:
+    """Serialize a WP dict into the contract required by telegram-task-tracker."""
+    return {
+        "id": wp["id"],
+        "type": hal_link(wp, "type"),
+        "subject": wp.get("subject", ""),
+        "status": hal_link(wp, "status"),
+        "priority": hal_link(wp, "priority"),
+        "assignee": hal_link(wp, "assignee") if hal_id(wp, "assignee") else "Unassigned",
+        "responsible": hal_link(wp, "responsible") if hal_id(wp, "responsible") else None,
+        "updatedAt": (wp.get("updatedAt") or "")[:10] or None,
+        "createdAt": (wp.get("createdAt") or "")[:10] or None,
+        "startDate": wp.get("startDate"),
+        "dueDate": wp.get("dueDate"),
+        "description": (wp.get("description") or {}).get("raw", "") or "",
+        "percentageDone": wp.get("percentageDone"),
+        "estimatedTime": wp.get("estimatedTime"),
+        "version": hal_link(wp, "version") if hal_id(wp, "version") else None,
+        "category": hal_link(wp, "category") if hal_id(wp, "category") else None,
+    }
+
+
 @click.command("wp-list")
 @click.option("-p", "--project", default=None, help="Project identifier")
-@click.option("-s", "--status", default=None, help="Filter by status name")
-@click.option("-a", "--assignee", default=None, help='Filter by assignee ("me" or user ID)')
+@click.option(
+    "-s",
+    "--status",
+    default=None,
+    help="Filter by status name, or 'open'/'closed'/'rejected' aliases",
+)
+@click.option(
+    "-a",
+    "--assignee",
+    default=None,
+    help='Filter by assignee ("me", numeric user ID, or username)',
+)
 @click.option("-t", "--type", "wp_type", default=None, help="Filter by type name")
-def wp_list(project: str | None, status: str | None, assignee: str | None, wp_type: str | None) -> None:
+@click.option(
+    "-f",
+    "--full",
+    is_flag=True,
+    default=False,
+    help="Emit full structured JSON for every WP (contract for downstream agents).",
+)
+def wp_list(
+    project: str | None,
+    status: str | None,
+    assignee: str | None,
+    wp_type: str | None,
+    full: bool,
+) -> None:
     """List work packages."""
     cfg = get_config()
     project = project or cfg.default_project
@@ -42,12 +89,28 @@ def wp_list(project: str | None, status: str | None, assignee: str | None, wp_ty
         proj = op_fetch(f"/projects/{project}")
         filters.append({"project": {"operator": "=", "values": [str(proj["id"])]}})
     if status:
-        href = resolve_status_href(status)
-        if href:
-            sid = href.rsplit("/", 1)[-1]
-            filters.append({"status": {"operator": "=", "values": [sid]}})
+        key = status.lower()
+        if key == "open":
+            ids = resolve_open_status_ids()
+            if ids:
+                filters.append({"status": {"operator": "=", "values": ids}})
+        elif key in ("closed", "rejected"):
+            href = resolve_status_href(key.capitalize())
+            if href:
+                sid = href.rsplit("/", 1)[-1]
+                filters.append({"status": {"operator": "=", "values": [sid]}})
+        else:
+            href = resolve_status_href(status)
+            if href:
+                sid = href.rsplit("/", 1)[-1]
+                filters.append({"status": {"operator": "=", "values": [sid]}})
     if assignee:
-        val = "me" if assignee.lower() == "me" else assignee
+        if assignee.lower() == "me":
+            val = "me"
+        elif assignee.isdigit():
+            val = assignee
+        else:
+            val = resolve_user_id(assignee)
         filters.append({"assignee": {"operator": "=", "values": [val]}})
     if wp_type:
         filters.append({"type": {"operator": "=", "values": [wp_type]}})
@@ -56,20 +119,29 @@ def wp_list(project: str | None, status: str | None, assignee: str | None, wp_ty
     resp = op_fetch(f'/work_packages?pageSize={cfg.max_results}{filter_param}&sortBy=[["updatedAt","desc"]]')
 
     elements = resp.get("_embedded", {}).get("elements", [])
+
+    if full:
+        rows = [_serialize_wp_full(wp) for wp in elements]
+        click.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+
     if not elements:
         click.echo("No work packages found.")
         return
 
+    click.echo("  ID          Type        Status      Priority    Assignee      Updated     Subject     Description")
     for wp in elements:
         st = hal_link(wp, "status")
         pri = hal_link(wp, "priority")
         asgn = hal_link(wp, "assignee")
         tp = hal_link(wp, "type")
         updated = (wp.get("updatedAt") or "")[:10]
+        description = wp.get("description", {}).get("raw", "-").strip()[:100] + "..."
+
         asgn_display = asgn if asgn != "?" else "Unassigned"
         click.echo(
             f"  #{str(wp['id']).ljust(6)}  {tp:<10}  {st:<14}  {pri:<8}  "
-            f"{asgn_display:<20}  {updated}  {wp['subject']}"
+            f"{asgn_display:<20}  {updated}  {wp['subject']}  {description}"
         )
     click.echo(f"\n{len(elements)} of {resp.get('total', '?')} work packages")
 

@@ -206,3 +206,147 @@ class TestWpUpdatePayload:
         assert result.exit_code == 0, result.output
         patch_call = mock_fetch.call_args_list[-1]
         assert "notify=false" in patch_call[0][0]
+
+
+def _sample_wp(description_raw: str = "Short desc") -> dict:
+    return {
+        "id": 101,
+        "subject": "Ship v1.2",
+        "updatedAt": "2026-04-18T03:14:15Z",
+        "createdAt": "2026-04-01T08:00:00Z",
+        "startDate": "2026-04-02",
+        "dueDate": "2026-04-25",
+        "description": {"raw": description_raw, "format": "markdown"},
+        "percentageDone": 40,
+        "estimatedTime": "PT8H",
+        "_links": {
+            "type": {"title": "Task"},
+            "status": {"title": "In progress"},
+            "priority": {"title": "Normal"},
+            "assignee": {"href": "/api/v3/users/5", "title": "Alice"},
+            "responsible": {"href": "/api/v3/users/7", "title": "Bob"},
+            "version": {"href": "/api/v3/versions/3", "title": "Sprint 1"},
+            "category": {"href": "/api/v3/categories/2", "title": "Backend"},
+        },
+    }
+
+
+def _find_wp_list_call(mock_fetch: MagicMock) -> str:
+    """Return the path argument of the /work_packages op_fetch call."""
+    for c in mock_fetch.call_args_list:
+        path = c[0][0]
+        if path.startswith("/work_packages"):
+            return path
+    raise AssertionError("no /work_packages call captured")
+
+
+class TestWpListFull:
+    """Verify wp-list --full behavior matches telegram-task-tracker contract."""
+
+    @patch("openproject_skill.commands.work_packages.op_fetch")
+    def test_full_returns_json_with_contract_fields(self, mock_fetch: MagicMock) -> None:
+        long_desc = "x" * 300
+        mock_fetch.side_effect = [
+            {"id": 1},  # /projects/demo
+            {"_embedded": {"elements": [_sample_wp(description_raw=long_desc)]}, "total": 1},
+        ]
+
+        from click.testing import CliRunner
+        from openproject_skill.commands.work_packages import wp_list
+
+        runner = CliRunner()
+        result = runner.invoke(wp_list, ["--project", "demo", "--full"])
+        assert result.exit_code == 0, result.output
+
+        rows = json.loads(result.output)
+        assert isinstance(rows, list) and len(rows) == 1
+        row = rows[0]
+
+        expected_keys = {
+            "id", "type", "subject", "status", "priority", "assignee",
+            "responsible", "updatedAt", "createdAt", "startDate", "dueDate",
+            "description", "percentageDone", "estimatedTime", "version", "category",
+        }
+        assert expected_keys <= set(row.keys())
+
+        assert row["id"] == 101
+        assert row["type"] == "Task"
+        assert row["subject"] == "Ship v1.2"
+        assert row["status"] == "In progress"
+        assert row["priority"] == "Normal"
+        assert row["assignee"] == "Alice"
+        assert row["responsible"] == "Bob"
+        assert row["version"] == "Sprint 1"
+        assert row["category"] == "Backend"
+        assert row["startDate"] == "2026-04-02"
+        assert row["dueDate"] == "2026-04-25"
+        assert row["updatedAt"] == "2026-04-18"  # YYYY-MM-DD only
+        assert row["createdAt"] == "2026-04-01"
+        assert row["percentageDone"] == 40
+        assert row["estimatedTime"] == "PT8H"
+        assert row["description"] == long_desc  # NOT truncated
+
+    @patch("openproject_skill.commands.work_packages.resolve_open_status_ids", return_value=["1", "7", "12"])
+    @patch("openproject_skill.commands.work_packages.op_fetch")
+    def test_status_open_resolves_to_non_terminal_ids(
+        self, mock_fetch: MagicMock, mock_open_ids: MagicMock
+    ) -> None:
+        mock_fetch.side_effect = [
+            {"id": 1},  # /projects/demo
+            {"_embedded": {"elements": []}, "total": 0},
+        ]
+
+        from click.testing import CliRunner
+        from openproject_skill.commands.work_packages import wp_list
+
+        runner = CliRunner()
+        result = runner.invoke(wp_list, ["--project", "demo", "--status", "open", "--full"])
+        assert result.exit_code == 0, result.output
+
+        wp_path = _find_wp_list_call(mock_fetch)
+        # filters=...<urlencoded-or-raw JSON>...
+        assert '"status"' in wp_path
+        assert '"values": ["1", "7", "12"]' in wp_path
+        mock_open_ids.assert_called_once()
+
+    @patch("openproject_skill.commands.work_packages.resolve_user_id", return_value="42")
+    @patch("openproject_skill.commands.work_packages.op_fetch")
+    def test_assignee_by_name_resolves_to_id(
+        self, mock_fetch: MagicMock, mock_resolve: MagicMock
+    ) -> None:
+        mock_fetch.side_effect = [
+            {"id": 1},  # /projects/demo
+            {"_embedded": {"elements": []}, "total": 0},
+        ]
+
+        from click.testing import CliRunner
+        from openproject_skill.commands.work_packages import wp_list
+
+        runner = CliRunner()
+        result = runner.invoke(wp_list, ["--project", "demo", "--assignee", "Alice", "--full"])
+        assert result.exit_code == 0, result.output
+
+        mock_resolve.assert_called_once_with("Alice")
+        wp_path = _find_wp_list_call(mock_fetch)
+        assert '"assignee"' in wp_path
+        assert '"values": ["42"]' in wp_path
+        assert "Alice" not in wp_path  # raw name must not leak into filter
+
+    @patch("openproject_skill.commands.work_packages.op_fetch")
+    def test_default_mode_still_truncates(self, mock_fetch: MagicMock) -> None:
+        long_desc = "y" * 300
+        mock_fetch.side_effect = [
+            {"id": 1},  # /projects/demo
+            {"_embedded": {"elements": [_sample_wp(description_raw=long_desc)]}, "total": 1},
+        ]
+
+        from click.testing import CliRunner
+        from openproject_skill.commands.work_packages import wp_list
+
+        runner = CliRunner()
+        result = runner.invoke(wp_list, ["--project", "demo"])
+        assert result.exit_code == 0, result.output
+
+        # description preview: first 100 chars of "y"*300 + "..."
+        assert ("y" * 100 + "...") in result.output
+        assert ("y" * 101) not in result.output  # did not leak full text
