@@ -31,7 +31,9 @@ class OpenProjectCLI(click.MultiCommand):
         from openproject_skill.commands.time_entries import (
             time_create, time_delete, time_list, time_update,
         )
-        from openproject_skill.commands.users import user_list, user_me, user_read
+        from openproject_skill.commands.users import (
+            user_create, user_delete, user_list, user_me, user_read, user_update,
+        )
         from openproject_skill.commands.statuses import (
             category_list, member_list, priority_list, status_list, type_list, version_list,
         )
@@ -95,7 +97,7 @@ class OpenProjectCLI(click.MultiCommand):
             # Time entries
             time_list, time_create, time_update, time_delete,
             # Users
-            user_list, user_read, user_me,
+            user_list, user_read, user_me, user_create, user_update, user_delete,
             # Statuses / reference data
             status_list, type_list, priority_list, member_list, version_list, category_list,
             # Notifications
